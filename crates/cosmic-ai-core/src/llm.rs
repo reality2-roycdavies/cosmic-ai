@@ -1,5 +1,7 @@
 use anyhow::{Result, bail};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 /// A message in a conversation
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +222,263 @@ pub async fn query_openai(config: &LlmConfig, system: &str, messages: &[Message]
         .to_string();
 
     Ok(LlmResponse { content, backend: Backend::OpenAI })
+}
+
+/// Streaming event from an LLM backend
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// A chunk of text from the response
+    Token(String),
+    /// The response is complete, includes the backend used
+    Done(Backend),
+    /// An error occurred
+    Error(String),
+}
+
+/// Stream ollama response token by token
+pub async fn stream_ollama(
+    config: &LlmConfig,
+    system: &str,
+    messages: &[Message],
+) -> Result<mpsc::Receiver<StreamEvent>> {
+    let client = reqwest::Client::new();
+
+    let mut ollama_messages: Vec<serde_json::Value> = vec![
+        serde_json::json!({"role": "system", "content": system}),
+    ];
+    for msg in messages {
+        ollama_messages.push(serde_json::json!({"role": &msg.role, "content": &msg.content}));
+    }
+
+    let body = serde_json::json!({
+        "model": config.ollama_model,
+        "messages": ollama_messages,
+        "stream": true,
+    });
+
+    let resp = client
+        .post(format!("{}/api/chat", config.ollama_url))
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("Ollama request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        bail!("Ollama error: {}", resp.status());
+    }
+
+    let (tx, rx) = mpsc::channel(256);
+    let mut stream = resp.bytes_stream();
+
+    tokio::spawn(async move {
+        let mut buffer = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    // Process complete JSON lines
+                    while let Some(newline_pos) = buffer.find('\n') {
+                        let line = buffer[..newline_pos].to_string();
+                        buffer = buffer[newline_pos + 1..].to_string();
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        if let Ok(data) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if let Some(content) = data["message"]["content"].as_str() {
+                                if !content.is_empty() {
+                                    let _ = tx.send(StreamEvent::Token(content.to_string())).await;
+                                }
+                            }
+                            if data["done"].as_bool() == Some(true) {
+                                let _ = tx.send(StreamEvent::Done(Backend::Ollama)).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(StreamEvent::Error(e.to_string())).await;
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(StreamEvent::Done(Backend::Ollama)).await;
+    });
+
+    Ok(rx)
+}
+
+/// Stream Claude API response
+pub async fn stream_claude(
+    config: &LlmConfig,
+    system: &str,
+    messages: &[Message],
+) -> Result<mpsc::Receiver<StreamEvent>> {
+    let api_key = config.claude_api_key.as_deref()
+        .ok_or_else(|| anyhow::anyhow!("No Claude API key configured"))?;
+
+    let client = reqwest::Client::new();
+
+    let api_messages: Vec<serde_json::Value> = messages.iter()
+        .map(|m| serde_json::json!({"role": &m.role, "content": &m.content}))
+        .collect();
+
+    let body = serde_json::json!({
+        "model": config.claude_model,
+        "max_tokens": 4096,
+        "system": system,
+        "messages": api_messages,
+        "stream": true,
+    });
+
+    let resp = client
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(120))
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await?;
+        bail!("Claude API error {}: {}", status, text);
+    }
+
+    let (tx, rx) = mpsc::channel(256);
+    let mut stream = resp.bytes_stream();
+
+    tokio::spawn(async move {
+        let mut buffer = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(newline_pos) = buffer.find('\n') {
+                        let line = buffer[..newline_pos].to_string();
+                        buffer = buffer[newline_pos + 1..].to_string();
+                        let line = line.trim();
+                        if line.is_empty() || !line.starts_with("data: ") {
+                            continue;
+                        }
+                        let json_str = &line[6..];
+                        if json_str == "[DONE]" {
+                            let _ = tx.send(StreamEvent::Done(Backend::Claude)).await;
+                            return;
+                        }
+                        if let Ok(data) = serde_json::from_str::<serde_json::Value>(json_str) {
+                            let event_type = data["type"].as_str().unwrap_or("");
+                            match event_type {
+                                "content_block_delta" => {
+                                    if let Some(text) = data["delta"]["text"].as_str() {
+                                        if !text.is_empty() {
+                                            let _ = tx.send(StreamEvent::Token(text.to_string())).await;
+                                        }
+                                    }
+                                }
+                                "message_stop" => {
+                                    let _ = tx.send(StreamEvent::Done(Backend::Claude)).await;
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(StreamEvent::Error(e.to_string())).await;
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(StreamEvent::Done(Backend::Claude)).await;
+    });
+
+    Ok(rx)
+}
+
+/// Stream OpenAI API response
+pub async fn stream_openai(
+    config: &LlmConfig,
+    system: &str,
+    messages: &[Message],
+) -> Result<mpsc::Receiver<StreamEvent>> {
+    let api_key = config.openai_api_key.as_deref()
+        .ok_or_else(|| anyhow::anyhow!("No OpenAI API key configured"))?;
+
+    let client = reqwest::Client::new();
+
+    let mut api_messages: Vec<serde_json::Value> = vec![
+        serde_json::json!({"role": "system", "content": system}),
+    ];
+    for msg in messages {
+        api_messages.push(serde_json::json!({"role": &msg.role, "content": &msg.content}));
+    }
+
+    let body = serde_json::json!({
+        "model": config.openai_model,
+        "messages": api_messages,
+        "stream": true,
+    });
+
+    let resp = client
+        .post("https://api.openai.com/v1/chat/completions")
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("content-type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(120))
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await?;
+        bail!("OpenAI API error {}: {}", status, text);
+    }
+
+    let (tx, rx) = mpsc::channel(256);
+    let mut stream = resp.bytes_stream();
+
+    tokio::spawn(async move {
+        let mut buffer = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(newline_pos) = buffer.find('\n') {
+                        let line = buffer[..newline_pos].to_string();
+                        buffer = buffer[newline_pos + 1..].to_string();
+                        let line = line.trim();
+                        if line.is_empty() || !line.starts_with("data: ") {
+                            continue;
+                        }
+                        let json_str = &line[6..];
+                        if json_str == "[DONE]" {
+                            let _ = tx.send(StreamEvent::Done(Backend::OpenAI)).await;
+                            return;
+                        }
+                        if let Ok(data) = serde_json::from_str::<serde_json::Value>(json_str) {
+                            if let Some(content) = data["choices"][0]["delta"]["content"].as_str() {
+                                if !content.is_empty() {
+                                    let _ = tx.send(StreamEvent::Token(content.to_string())).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(StreamEvent::Error(e.to_string())).await;
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(StreamEvent::Done(Backend::OpenAI)).await;
+    });
+
+    Ok(rx)
 }
 
 /// Check if ollama is reachable, retrying up to 20 times at 1s intervals

@@ -1,7 +1,8 @@
 use anyhow::Result;
 use tracing::{info, warn};
 
-use crate::llm::{self, Backend, LlmConfig, LlmResponse, Message};
+use crate::llm::{self, Backend, LlmConfig, LlmResponse, Message, StreamEvent};
+use tokio::sync::mpsc;
 use crate::system::SystemContext;
 
 fn system_prompt(name: &str) -> String {
@@ -64,6 +65,56 @@ pub async fn query(
     }
 
     anyhow::bail!("No LLM backends available. Ensure ollama is running (systemctl start ollama)")
+}
+
+/// Route a streaming query to the best available backend
+pub async fn query_stream(
+    config: &LlmConfig,
+    messages: &[Message],
+    preferred: Option<Backend>,
+    system_context: Option<&SystemContext>,
+) -> Result<mpsc::Receiver<StreamEvent>> {
+    let base = system_prompt(&config.name);
+    let system_prompt = match system_context {
+        Some(ctx) => format!("{}{}", base, ctx.as_prompt()),
+        None => base,
+    };
+
+    if let Some(backend) = preferred {
+        match try_stream_backend(config, backend, &system_prompt, messages).await {
+            Ok(rx) => return Ok(rx),
+            Err(e) => warn!("Preferred backend {:?} failed: {}", backend, e),
+        }
+    }
+
+    let backends = [Backend::Ollama, Backend::Claude, Backend::OpenAI];
+    for backend in &backends {
+        match try_stream_backend(config, *backend, &system_prompt, messages).await {
+            Ok(rx) => {
+                info!("Streaming from backend: {:?}", backend);
+                return Ok(rx);
+            }
+            Err(e) => {
+                warn!("Backend {:?} unavailable: {}", backend, e);
+                continue;
+            }
+        }
+    }
+
+    anyhow::bail!("No LLM backends available. Ensure ollama is running (systemctl start ollama)")
+}
+
+async fn try_stream_backend(
+    config: &LlmConfig,
+    backend: Backend,
+    system_prompt: &str,
+    messages: &[Message],
+) -> Result<mpsc::Receiver<StreamEvent>> {
+    match backend {
+        Backend::Ollama => llm::stream_ollama(config, system_prompt, messages).await,
+        Backend::Claude => llm::stream_claude(config, system_prompt, messages).await,
+        Backend::OpenAI => llm::stream_openai(config, system_prompt, messages).await,
+    }
 }
 
 async fn try_backend(

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
-use cosmic_ai_core::{llm::{Backend, LlmConfig, Message}, router, system::SystemContext};
+use cosmic_ai_core::{llm::{Backend, LlmConfig, Message, StreamEvent}, router, system::SystemContext};
+use crossterm::style::Stylize;
 use std::io::{self, BufRead, Write};
 use std::os::unix;
 use std::path::PathBuf;
@@ -33,7 +34,8 @@ INTERACTIVE MODE (run with no arguments):
   clear                                Start a new conversation
   context                              Show gathered system info
   history                              Show conversation history
-  (all built-in commands above also work in interactive mode)")]
+  (all built-in commands above also work in interactive mode)
+  (blank line submits; use \\\\ at end of line to continue)")]
 struct Cli {
     /// Query to send (omit for interactive mode)
     query: Vec<String>,
@@ -59,7 +61,8 @@ struct Cli {
     history: bool,
 }
 
-/// First-run setup wizard
+// ─── First-run setup wizard ─────────────────────────────────────────────────
+
 fn setup_wizard() -> Result<LlmConfig> {
     let stdin = io::stdin();
     let mut config = LlmConfig::default();
@@ -78,7 +81,6 @@ fn setup_wizard() -> Result<LlmConfig> {
         config.name = name.to_string();
     }
 
-    // Create symlink with chosen name
     if config.name != "ai" {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
         let bin_dir = PathBuf::from(&home).join(".local/bin");
@@ -140,12 +142,12 @@ fn setup_wizard() -> Result<LlmConfig> {
     Ok(config)
 }
 
-/// Try to handle input as a config command. Returns true if handled.
+// ─── Config commands ────────────────────────────────────────────────────────
+
 fn try_config_command(input: &str) -> Result<bool> {
     let lower = input.to_lowercase();
     let words: Vec<&str> = input.split_whitespace().collect();
 
-    // "show config" / "show settings"
     if lower.contains("show config") || lower.contains("show settings") || lower == "config" {
         let config = LlmConfig::load()?;
         println!("Configuration (~/.config/cosmic-ai/config.json):\n");
@@ -159,15 +161,11 @@ fn try_config_command(input: &str) -> Result<bool> {
         return Ok(true);
     }
 
-    // "use <model-or-backend>" — switch model
     if lower.starts_with("use ") && words.len() == 2 {
         let target = words[1];
         let mut config = LlmConfig::load()?;
         match target.to_lowercase().as_str() {
-            // Backend shortcuts
-            "claude" => { config.ollama_model = config.ollama_model.clone(); /* no change to ollama */ }
-            "openai" => {}
-            // Known ollama models
+            "claude" | "openai" => {}
             _ => {
                 config.ollama_model = target.to_string();
                 config.save()?;
@@ -177,9 +175,7 @@ fn try_config_command(input: &str) -> Result<bool> {
         }
     }
 
-    // "set claude key <key>" / "set openai key <key>" / "claude key <key>"
     if (lower.contains("claude") || lower.contains("openai")) && lower.contains("key") {
-        // Find something that looks like an API key (long alphanumeric/dash string)
         if let Some(key) = words.iter().find(|w| w.len() > 20 && !w.contains("key")) {
             let mut config = LlmConfig::load()?;
             if lower.contains("claude") {
@@ -217,7 +213,6 @@ fn try_config_command(input: &str) -> Result<bool> {
         }
     }
 
-    // "set model <backend> <model>" / "set ollama model <name>"
     if lower.contains("set") && lower.contains("model") {
         let mut config = LlmConfig::load()?;
         if let Some(model_name) = words.last() {
@@ -240,7 +235,6 @@ fn try_config_command(input: &str) -> Result<bool> {
         }
     }
 
-    // "call me <name>" / "set name <name>"
     if (lower.starts_with("call me ") || lower.starts_with("set name ")) && words.len() >= 3 {
         let new_name = words.last().unwrap().to_string();
         let mut config = LlmConfig::load()?;
@@ -248,7 +242,6 @@ fn try_config_command(input: &str) -> Result<bool> {
         config.name = new_name.clone();
         config.save()?;
 
-        // Create symlink
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
         let bin_dir = PathBuf::from(&home).join(".local/bin");
         let ai_bin = bin_dir.join("ai");
@@ -256,7 +249,6 @@ fn try_config_command(input: &str) -> Result<bool> {
         if ai_bin.exists() && !named_bin.exists() {
             let _ = unix::fs::symlink(&ai_bin, &named_bin);
         }
-        // Remove old symlink if it was different
         if old_name != "ai" && old_name != new_name {
             let old_bin = bin_dir.join(&old_name);
             if old_bin.is_symlink() {
@@ -268,7 +260,6 @@ fn try_config_command(input: &str) -> Result<bool> {
         return Ok(true);
     }
 
-    // "list models" / "show models"
     if lower == "list models" || lower == "show models" || lower == "models" {
         println!("Fetching ollama models...");
         let output = Command::new("ollama").arg("list").output();
@@ -281,6 +272,8 @@ fn try_config_command(input: &str) -> Result<bool> {
 
     Ok(false)
 }
+
+// ─── History ────────────────────────────────────────────────────────────────
 
 fn history_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
@@ -304,7 +297,6 @@ fn save_history(messages: &[Message]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Keep last 100 messages to avoid unbounded growth
     let to_save = if messages.len() > 100 {
         &messages[messages.len() - 100..]
     } else {
@@ -314,7 +306,8 @@ fn save_history(messages: &[Message]) -> Result<()> {
     Ok(())
 }
 
-/// Check if user input is asking to run commands from the previous response
+// ─── Command execution ─────────────────────────────────────────────────────
+
 fn is_run_request(input: &str) -> bool {
     let input = input.to_lowercase();
     let patterns = [
@@ -325,9 +318,7 @@ fn is_run_request(input: &str) -> bool {
     patterns.iter().any(|p| input.contains(p))
 }
 
-/// Extract and run commands from the last AI response in history
 fn run_commands_from_history(messages: &[Message]) -> Result<bool> {
-    // Find the last assistant message
     if let Some(last) = messages.iter().rev().find(|m| m.role == "assistant") {
         let commands = extract_shell_blocks(&last.content);
         if commands.is_empty() {
@@ -344,7 +335,6 @@ fn run_commands_from_history(messages: &[Message]) -> Result<bool> {
     }
 }
 
-/// Extract shell code blocks from text
 fn extract_shell_blocks(text: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut in_block = false;
@@ -368,7 +358,6 @@ fn extract_shell_blocks(text: &str) -> Vec<String> {
     blocks
 }
 
-/// Look for code blocks with shell commands in the response and offer to run them
 fn offer_to_run_commands(response: &str) -> Result<()> {
     for cmd in &extract_shell_blocks(response) {
         offer_single_command(cmd)?;
@@ -381,12 +370,11 @@ fn is_shell_block(lang: &str) -> bool {
 }
 
 fn offer_single_command(cmd: &str) -> Result<()> {
-    // Skip if it contains sudo — show it but require manual confirmation
     let has_sudo = cmd.lines().any(|l| l.trim().starts_with("sudo"));
 
     println!("\n  Run this command?");
     for line in cmd.lines() {
-        println!("  $ {}", line);
+        println!("  {} {}", "$ ".dark_yellow(), line);
     }
     if has_sudo {
         println!("  (contains sudo — will need your password)");
@@ -404,7 +392,7 @@ fn offer_single_command(cmd: &str) -> Result<()> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            println!("  $ {}", line);
+            println!("  {} {}", "$ ".dark_yellow(), line);
             let output = Command::new("bash")
                 .arg("-c")
                 .arg(line)
@@ -430,6 +418,166 @@ fn offer_single_command(cmd: &str) -> Result<()> {
 
     Ok(())
 }
+
+// ─── Spinner ────────────────────────────────────────────────────────────────
+
+struct Spinner {
+    #[allow(dead_code)]
+    handle: Option<tokio::task::JoinHandle<()>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Spinner {
+    fn start(label: &str) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let label = label.to_string();
+        let handle = tokio::spawn(async move {
+            let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            let mut i = 0;
+            loop {
+                if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Clear spinner line
+                    eprint!("\r\x1b[K");
+                    let _ = io::stderr().flush();
+                    break;
+                }
+                eprint!("\r\x1b[2m{} {}\x1b[0m", frames[i % frames.len()], label);
+                let _ = io::stderr().flush();
+                i += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+        });
+        Self { handle: Some(handle), stop }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ─── Markdown rendering ────────────────────────────────────────────────────
+
+#[allow(dead_code)]
+fn render_markdown(text: &str) {
+    // Get terminal width
+    let width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
+    let skin = termimad::MadSkin::default();
+    let rendered = skin.text(text, Some(width));
+    print!("{}", rendered);
+}
+
+// ─── Streaming output ──────────────────────────────────────────────────────
+
+/// Stream a response from the LLM, printing tokens as they arrive.
+/// Returns the full accumulated response text and the backend used.
+async fn stream_response(
+    config: &LlmConfig,
+    messages: &[Message],
+    preferred: Option<Backend>,
+    context: Option<&SystemContext>,
+) -> Result<(String, Backend)> {
+    let mut spinner = Spinner::start("thinking...");
+
+    let mut rx = router::query_stream(config, messages, preferred, context).await?;
+
+    let mut full_response = String::new();
+    let mut backend_used = Backend::Ollama;
+    let mut first_token = true;
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Token(token) => {
+                if first_token {
+                    spinner.stop();
+                    // Small delay to let spinner clear
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    first_token = false;
+                }
+                print!("{}", token);
+                io::stdout().flush()?;
+                full_response.push_str(&token);
+            }
+            StreamEvent::Done(backend) => {
+                backend_used = backend;
+                break;
+            }
+            StreamEvent::Error(e) => {
+                spinner.stop();
+                return Err(anyhow::anyhow!("Stream error: {}", e));
+            }
+        }
+    }
+
+    if !full_response.is_empty() {
+        println!(); // newline after streaming
+    }
+
+    Ok((full_response, backend_used))
+}
+
+// ─── Multi-line input ───────────────────────────────────────────────────────
+
+/// Read multi-line input from stdin.
+/// - Empty line submits the input
+/// - Line ending with \ continues to next line
+/// Returns None on EOF
+fn read_multiline_input(prompt: &str) -> Option<String> {
+    let stdin = io::stdin();
+    let mut lines = Vec::new();
+    let mut first = true;
+
+    loop {
+        if first {
+            print!("{}", prompt);
+            first = false;
+        } else {
+            print!("  {} ", "...".dark_grey());
+        }
+        io::stdout().flush().ok()?;
+
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).ok()? == 0 {
+            return None; // EOF
+        }
+
+        let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
+
+        // Empty line on first input = skip, on subsequent = submit
+        if trimmed.is_empty() {
+            if lines.is_empty() {
+                first = true;
+                continue;
+            }
+            break;
+        }
+
+        // Line continuation with backslash
+        if trimmed.ends_with('\\') {
+            lines.push(trimmed[..trimmed.len() - 1].to_string());
+            continue;
+        }
+
+        lines.push(trimmed.to_string());
+
+        // Single line input: submit immediately (most common case)
+        // Multi-line only happens with \ continuation or when pasting
+        if lines.len() == 1 {
+            break;
+        }
+    }
+
+    let result = lines.join("\n").trim().to_string();
+    if result.is_empty() { None } else { Some(result) }
+}
+
+// ─── Main ───────────────────────────────────────────────────────────────────
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -462,8 +610,8 @@ async fn main() -> Result<()> {
             println!("No conversation history.");
         } else {
             for msg in &messages {
-                let prefix = if msg.role == "user" { "you" } else { " ai" };
-                println!("{}> {}\n", prefix, msg.content);
+                let prefix = if msg.role == "user" { "you" } else { &config.name };
+                println!("{} {}\n", format!("{}›", prefix).dark_cyan(), msg.content);
             }
         }
         return Ok(());
@@ -481,11 +629,9 @@ async fn main() -> Result<()> {
         interactive_mode(&config, preferred, context.as_ref(), cli.new).await
     } else {
         let query = cli.query.join(" ");
-        // Check for config commands first
         if try_config_command(&query)? {
             return Ok(());
         }
-        // If user says "run that" etc., run commands from last response
         if is_run_request(&query) {
             let messages = load_history();
             run_commands_from_history(&messages)?;
@@ -518,15 +664,17 @@ async fn one_shot(
         content: query.into(),
     });
 
-    let response = router::query(config, &messages, preferred, context).await?;
-    println!("{}", response.content);
-    eprintln!("\n[{}]", response.backend);
+    println!();
+    let (response_text, backend) = stream_response(config, &messages, preferred, context).await?;
 
-    offer_to_run_commands(&response.content)?;
+    // Show backend indicator
+    eprintln!("\n{}", format!("[{}]", backend).dark_grey());
+
+    offer_to_run_commands(&response_text)?;
 
     messages.push(Message {
         role: "assistant".into(),
-        content: response.content,
+        content: response_text,
     });
     save_history(&messages)?;
 
@@ -540,36 +688,29 @@ async fn interactive_mode(
     new: bool,
 ) -> Result<()> {
     let mut messages = if new { Vec::new() } else { load_history() };
-    let stdin = io::stdin();
 
-    println!("{} interactive mode", config.name);
-    println!("  quit/exit  — exit    clear — new conversation");
-    println!("  context    — show system info    history — show conversation");
+    println!();
+    println!("  {} {}", config.name.clone().bold(), "interactive mode".dark_grey());
+    println!("  {} {}", "commands:".dark_grey(), "quit · clear · context · history · run that".dark_grey());
     if !messages.is_empty() {
-        println!("  (resumed {} messages from history, use --new to start fresh)", messages.len());
+        println!("  {}", format!("(resumed {} messages, use --new to start fresh)", messages.len()).dark_grey());
     }
     println!();
 
+    let prompt = format!("{}› ", "you".dark_cyan());
+
     loop {
-        print!("you> ");
-        io::stdout().flush()?;
+        let input = match read_multiline_input(&prompt) {
+            Some(s) => s,
+            None => break,
+        };
 
-        let mut input = String::new();
-        if stdin.lock().read_line(&mut input)? == 0 {
-            break;
-        }
-
-        let input = input.trim();
-        if input.is_empty() {
-            continue;
-        }
-
-        match input {
+        match input.as_str() {
             "quit" | "exit" => break,
             "clear" => {
                 messages.clear();
                 save_history(&messages)?;
-                println!("Conversation cleared.\n");
+                println!("  {}\n", "Conversation cleared.".dark_grey());
                 continue;
             }
             "context" => {
@@ -582,11 +723,11 @@ async fn interactive_mode(
             }
             "history" => {
                 if messages.is_empty() {
-                    println!("No conversation history.\n");
+                    println!("  {}\n", "No conversation history.".dark_grey());
                 } else {
                     for msg in &messages {
-                        let prefix = if msg.role == "user" { "you".to_string() } else { format!("{:>3}", config.name) };
-                        println!("{}> {}\n", prefix, msg.content);
+                        let prefix = if msg.role == "user" { "you" } else { &config.name };
+                        println!("{} {}\n", format!("{}›", prefix).dark_cyan(), msg.content);
                     }
                 }
                 continue;
@@ -603,24 +744,25 @@ async fn interactive_mode(
 
         messages.push(Message {
             role: "user".into(),
-            content: input.into(),
+            content: input.clone(),
         });
 
-        match router::query(config, &messages, preferred, context).await {
-            Ok(response) => {
-                println!("\n{}", response.content);
-                eprintln!("[{}]\n", response.backend);
+        println!();
+        match stream_response(config, &messages, preferred, context).await {
+            Ok((response_text, backend)) => {
+                eprintln!("{}", format!("[{}]", backend).dark_grey());
 
-                offer_to_run_commands(&response.content)?;
+                offer_to_run_commands(&response_text)?;
 
                 messages.push(Message {
                     role: "assistant".into(),
-                    content: response.content,
+                    content: response_text,
                 });
                 save_history(&messages)?;
+                println!();
             }
             Err(e) => {
-                eprintln!("Error: {}\n", e);
+                eprintln!("{}\n", format!("Error: {}", e).red());
                 messages.pop();
             }
         }
