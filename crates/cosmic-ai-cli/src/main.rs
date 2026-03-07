@@ -7,7 +7,33 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[derive(Parser)]
-#[command(name = "ai", about = "Local-first AI assistant for Linux")]
+#[command(name = "ai", about = "Local-first AI assistant for Linux", long_about = "\
+Local-first AI assistant for Linux
+
+QUERY EXAMPLES:
+  ai \"why is my wifi not working?\"
+  ai \"what's using all my disk space?\"
+  ai -b claude \"explain quantum computing\"
+
+BUILT-IN COMMANDS (use as query text):
+  show config                          Show current configuration
+  models                               List available ollama models
+  use <model>                          Switch ollama model (e.g. use llama3.2)
+  set claude key <key>                 Set Claude API key
+  set openai key <key>                 Set OpenAI API key
+  set model claude <model>             Change Claude model
+  set model openai <model>             Change OpenAI model
+  clear claude key                     Remove Claude API key
+  clear openai key                     Remove OpenAI API key
+  call me <name>                       Rename the assistant
+  run that / do it / go ahead          Run commands from last AI response
+
+INTERACTIVE MODE (run with no arguments):
+  quit / exit                          Exit interactive mode
+  clear                                Start a new conversation
+  context                              Show gathered system info
+  history                              Show conversation history
+  (all built-in commands above also work in interactive mode)")]
 struct Cli {
     /// Query to send (omit for interactive mode)
     query: Vec<String>,
