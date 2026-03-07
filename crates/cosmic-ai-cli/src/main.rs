@@ -17,15 +17,18 @@ QUERY EXAMPLES:
   ai -b claude \"explain quantum computing\"
 
 BUILT-IN COMMANDS (use as query text):
+  login                                Guided setup for all AI providers
+  login claude                         Set up Claude API key (with browser)
+  login openai                         Set up OpenAI API key (with browser)
+  login ollama                         Check ollama status and models
+  logout claude / openai               Remove an API key
   show config                          Show current configuration
   models                               List available ollama models
   use <model>                          Switch ollama model (e.g. use llama3.2)
-  set claude key <key>                 Set Claude API key
-  set openai key <key>                 Set OpenAI API key
+  set claude key <key>                 Set Claude API key directly
+  set openai key <key>                 Set OpenAI API key directly
   set model claude <model>             Change Claude model
   set model openai <model>             Change OpenAI model
-  clear claude key                     Remove Claude API key
-  clear openai key                     Remove OpenAI API key
   call me <name>                       Rename the assistant
   run that / do it / go ahead          Run commands from last AI response
 
@@ -108,38 +111,274 @@ fn setup_wizard() -> Result<LlmConfig> {
         config.ollama_model = model.to_string();
     }
 
-    println!();
-    println!("Do you have a Claude API key? (paste it or press Enter to skip)");
-    print!("> ");
-    io::stdout().flush()?;
-
-    let mut claude_key = String::new();
-    stdin.lock().read_line(&mut claude_key)?;
-    let claude_key = claude_key.trim();
-    if !claude_key.is_empty() {
-        config.claude_api_key = Some(claude_key.to_string());
-    }
-
-    println!();
-    println!("Do you have an OpenAI API key? (paste it or press Enter to skip)");
-    print!("> ");
-    io::stdout().flush()?;
-
-    let mut openai_key = String::new();
-    stdin.lock().read_line(&mut openai_key)?;
-    let openai_key = openai_key.trim();
-    if !openai_key.is_empty() {
-        config.openai_api_key = Some(openai_key.to_string());
-    }
-
+    // Save config first so login commands can read/update it
     config.save()?;
 
     println!();
-    println!("Setup complete! I'm {}, your local AI assistant.", config.name);
-    println!("Run '{} --help' for usage, or just ask me anything.", config.name);
+    println!("Now let's set up your AI backends.");
+    println!("Ollama (local) is the primary — cloud providers are optional fallbacks.");
+    println!();
+    print!("Would you like to set up cloud AI providers now? [y/N] ");
+    io::stdout().flush()?;
+
+    let mut setup_cloud = String::new();
+    stdin.lock().read_line(&mut setup_cloud)?;
+    if setup_cloud.trim().eq_ignore_ascii_case("y") {
+        // Check ollama status
+        login_provider("ollama")?;
+
+        println!("  {} Claude (Anthropic)", "─".dark_grey());
+        print!("  Set up Claude API key? [y/N] ");
+        io::stdout().flush()?;
+        let mut ans = String::new();
+        stdin.lock().read_line(&mut ans)?;
+        if ans.trim().eq_ignore_ascii_case("y") {
+            login_provider("claude")?;
+        }
+
+        println!("  {} OpenAI", "─".dark_grey());
+        print!("  Set up OpenAI API key? [y/N] ");
+        io::stdout().flush()?;
+        let mut ans = String::new();
+        stdin.lock().read_line(&mut ans)?;
+        if ans.trim().eq_ignore_ascii_case("y") {
+            login_provider("openai")?;
+        }
+    }
+
+    // Reload config in case login_provider updated it
+    config = LlmConfig::load()?;
+
+    println!();
+    println!("  {} Setup complete! I'm {}, your local AI assistant.", "✓".dark_green(), config.name);
+    println!("  Run '{} --help' for usage, or just ask me anything.", config.name);
+    println!("  Use '{} login' anytime to add or change API keys.", config.name);
     println!();
 
     Ok(config)
+}
+
+// ─── Login / API key setup ──────────────────────────────────────────────────
+
+fn login_provider(provider: &str) -> Result<()> {
+    let stdin = io::stdin();
+
+    match provider {
+        "claude" | "anthropic" => {
+            println!();
+            println!("  {} Claude (Anthropic) API Setup", "→".dark_cyan());
+            println!();
+            println!("  1. Go to: {}", "https://console.anthropic.com/settings/keys".underlined());
+            println!("     (create an account if you don't have one)");
+            println!("  2. Click \"Create Key\"");
+            println!("  3. Copy the key (starts with sk-ant-)");
+            println!();
+
+            // Try to open the URL in a browser
+            let _ = Command::new("xdg-open")
+                .arg("https://console.anthropic.com/settings/keys")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+
+            print!("  Paste your Claude API key: ");
+            io::stdout().flush()?;
+
+            let mut key = String::new();
+            stdin.lock().read_line(&mut key)?;
+            let key = key.trim();
+
+            if key.is_empty() {
+                println!("  Skipped.");
+                return Ok(());
+            }
+
+            if !key.starts_with("sk-ant-") {
+                println!("  {} That doesn't look like a Claude key (should start with sk-ant-)", "⚠".dark_yellow());
+                print!("  Save anyway? [y/N] ");
+                io::stdout().flush()?;
+                let mut confirm = String::new();
+                stdin.lock().read_line(&mut confirm)?;
+                if !confirm.trim().eq_ignore_ascii_case("y") {
+                    println!("  Not saved.");
+                    return Ok(());
+                }
+            }
+
+            let mut config = LlmConfig::load()?;
+            config.claude_api_key = Some(key.to_string());
+            config.save()?;
+
+            // Quick validation
+            print!("  Testing connection... ");
+            io::stdout().flush()?;
+            if test_claude_key(key) {
+                println!("{}", "✓ connected".dark_green());
+            } else {
+                println!("{}", "✗ could not verify (key saved anyway)".dark_yellow());
+            }
+            println!();
+        }
+
+        "openai" => {
+            println!();
+            println!("  {} OpenAI API Setup", "→".dark_cyan());
+            println!();
+            println!("  1. Go to: {}", "https://platform.openai.com/api-keys".underlined());
+            println!("     (create an account if you don't have one)");
+            println!("  2. Click \"Create new secret key\"");
+            println!("  3. Copy the key (starts with sk-)");
+            println!();
+
+            let _ = Command::new("xdg-open")
+                .arg("https://platform.openai.com/api-keys")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+
+            print!("  Paste your OpenAI API key: ");
+            io::stdout().flush()?;
+
+            let mut key = String::new();
+            stdin.lock().read_line(&mut key)?;
+            let key = key.trim();
+
+            if key.is_empty() {
+                println!("  Skipped.");
+                return Ok(());
+            }
+
+            if !key.starts_with("sk-") {
+                println!("  {} That doesn't look like an OpenAI key (should start with sk-)", "⚠".dark_yellow());
+                print!("  Save anyway? [y/N] ");
+                io::stdout().flush()?;
+                let mut confirm = String::new();
+                stdin.lock().read_line(&mut confirm)?;
+                if !confirm.trim().eq_ignore_ascii_case("y") {
+                    println!("  Not saved.");
+                    return Ok(());
+                }
+            }
+
+            let mut config = LlmConfig::load()?;
+            config.openai_api_key = Some(key.to_string());
+            config.save()?;
+
+            print!("  Testing connection... ");
+            io::stdout().flush()?;
+            if test_openai_key(key) {
+                println!("{}", "✓ connected".dark_green());
+            } else {
+                println!("{}", "✗ could not verify (key saved anyway)".dark_yellow());
+            }
+            println!();
+        }
+
+        "ollama" => {
+            println!();
+            println!("  {} Ollama Setup", "→".dark_cyan());
+            println!();
+            println!("  Ollama runs locally — no API key needed.");
+            println!();
+            println!("  Install: curl -fsSL https://ollama.com/install.sh | sh");
+            println!("  Start:   systemctl start ollama");
+            println!("  Pull:    ollama pull llama3.2");
+            println!();
+
+            let config = LlmConfig::load()?;
+            print!("  Checking ollama at {}... ", config.ollama_url);
+            io::stdout().flush()?;
+
+            let output = Command::new("curl")
+                .args(["-s", "-m", "3", &format!("{}/api/tags", config.ollama_url)])
+                .output();
+
+            match output {
+                Ok(o) if o.status.success() => {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) {
+                        let models: Vec<&str> = data["models"]
+                            .as_array()
+                            .map(|arr| arr.iter().filter_map(|m| m["name"].as_str()).collect())
+                            .unwrap_or_default();
+                        if models.is_empty() {
+                            println!("{}", "✓ running (no models pulled yet)".dark_yellow());
+                            println!("  Run: ollama pull llama3.2");
+                        } else {
+                            println!("{}", "✓ running".dark_green());
+                            println!("  Available models: {}", models.join(", "));
+                        }
+                    } else {
+                        println!("{}", "✓ running".dark_green());
+                    }
+                }
+                _ => {
+                    println!("{}", "✗ not reachable".red());
+                    println!("  Try: systemctl start ollama");
+                }
+            }
+            println!();
+        }
+
+        _ => {
+            println!("Unknown provider: {}. Use: login claude, login openai, or login ollama", provider);
+        }
+    }
+
+    Ok(())
+}
+
+fn test_claude_key(key: &str) -> bool {
+    let output = Command::new("curl")
+        .args([
+            "-s", "-m", "5",
+            "-H", &format!("x-api-key: {}", key),
+            "-H", "anthropic-version: 2023-06-01",
+            "https://api.anthropic.com/v1/models",
+        ])
+        .output();
+
+    match output {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            // A valid key returns model list, invalid returns error
+            !text.contains("invalid") && !text.contains("authentication_error") && o.status.success()
+        }
+        Err(_) => false,
+    }
+}
+
+fn test_openai_key(key: &str) -> bool {
+    let output = Command::new("curl")
+        .args([
+            "-s", "-m", "5",
+            "-H", &format!("Authorization: Bearer {}", key),
+            "https://api.openai.com/v1/models?limit=1",
+        ])
+        .output();
+
+    match output {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            !text.contains("invalid_api_key") && o.status.success()
+        }
+        Err(_) => false,
+    }
+}
+
+fn login_all() -> Result<()> {
+    println!();
+    println!("  {} Cloud AI Provider Setup", "→".dark_cyan());
+    println!("  These are optional fallbacks when ollama can't handle a query.");
+    println!();
+
+    login_provider("ollama")?;
+    login_provider("claude")?;
+    login_provider("openai")?;
+
+    println!("  {}", "Setup complete! Use 'show config' to see your configuration.".dark_green());
+    println!();
+    Ok(())
 }
 
 // ─── Config commands ────────────────────────────────────────────────────────
@@ -147,6 +386,29 @@ fn setup_wizard() -> Result<LlmConfig> {
 fn try_config_command(input: &str) -> Result<bool> {
     let lower = input.to_lowercase();
     let words: Vec<&str> = input.split_whitespace().collect();
+
+    // "login" / "login claude" / "login openai" / "login ollama"
+    if lower == "login" || lower == "login all" || lower == "setup" {
+        login_all()?;
+        return Ok(true);
+    }
+    if lower.starts_with("login ") && words.len() == 2 {
+        login_provider(words[1])?;
+        return Ok(true);
+    }
+    if lower == "logout claude" || lower == "logout openai" {
+        let mut config = LlmConfig::load()?;
+        if lower.contains("claude") {
+            config.claude_api_key = None;
+            config.save()?;
+            println!("Claude API key removed.");
+        } else {
+            config.openai_api_key = None;
+            config.save()?;
+            println!("OpenAI API key removed.");
+        }
+        return Ok(true);
+    }
 
     if lower.contains("show config") || lower.contains("show settings") || lower == "config" {
         let config = LlmConfig::load()?;
