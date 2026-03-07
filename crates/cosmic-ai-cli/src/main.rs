@@ -1,0 +1,604 @@
+use anyhow::Result;
+use clap::Parser;
+use cosmic_ai_core::{llm::{Backend, LlmConfig, Message}, router, system::SystemContext};
+use std::io::{self, BufRead, Write};
+use std::os::unix;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Parser)]
+#[command(name = "ai", about = "Local-first AI assistant for Linux")]
+struct Cli {
+    /// Query to send (omit for interactive mode)
+    query: Vec<String>,
+
+    /// Force a specific backend: ollama, claude, openai
+    #[arg(short, long)]
+    backend: Option<String>,
+
+    /// Skip gathering system context
+    #[arg(long)]
+    no_context: bool,
+
+    /// Show system context and exit
+    #[arg(long)]
+    show_context: bool,
+
+    /// Start a new conversation (ignore history)
+    #[arg(long)]
+    new: bool,
+
+    /// Show conversation history
+    #[arg(long)]
+    history: bool,
+}
+
+/// First-run setup wizard
+fn setup_wizard() -> Result<LlmConfig> {
+    let stdin = io::stdin();
+    let mut config = LlmConfig::default();
+
+    println!("Welcome to cosmic-ai!");
+    println!();
+    println!("Let's get you set up. First, what would you like to call me?");
+    println!("(e.g. alfred, jarvis, hal, or just press Enter for 'ai')");
+    print!("> ");
+    io::stdout().flush()?;
+
+    let mut name = String::new();
+    stdin.lock().read_line(&mut name)?;
+    let name = name.trim();
+    if !name.is_empty() {
+        config.name = name.to_string();
+    }
+
+    // Create symlink with chosen name
+    if config.name != "ai" {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        let bin_dir = PathBuf::from(&home).join(".local/bin");
+        let ai_bin = bin_dir.join("ai");
+        let named_bin = bin_dir.join(&config.name);
+
+        if ai_bin.exists() && !named_bin.exists() {
+            std::fs::create_dir_all(&bin_dir)?;
+            if unix::fs::symlink(&ai_bin, &named_bin).is_ok() {
+                println!("Created ~/.local/bin/{} → ai", config.name);
+            }
+        }
+    }
+
+    println!();
+    println!("Which ollama model would you like to use?");
+    println!("(press Enter for '{}', or type a model name like 'llama3.2', 'qwen2', 'mistral')", config.ollama_model);
+    print!("> ");
+    io::stdout().flush()?;
+
+    let mut model = String::new();
+    stdin.lock().read_line(&mut model)?;
+    let model = model.trim();
+    if !model.is_empty() {
+        config.ollama_model = model.to_string();
+    }
+
+    println!();
+    println!("Do you have a Claude API key? (paste it or press Enter to skip)");
+    print!("> ");
+    io::stdout().flush()?;
+
+    let mut claude_key = String::new();
+    stdin.lock().read_line(&mut claude_key)?;
+    let claude_key = claude_key.trim();
+    if !claude_key.is_empty() {
+        config.claude_api_key = Some(claude_key.to_string());
+    }
+
+    println!();
+    println!("Do you have an OpenAI API key? (paste it or press Enter to skip)");
+    print!("> ");
+    io::stdout().flush()?;
+
+    let mut openai_key = String::new();
+    stdin.lock().read_line(&mut openai_key)?;
+    let openai_key = openai_key.trim();
+    if !openai_key.is_empty() {
+        config.openai_api_key = Some(openai_key.to_string());
+    }
+
+    config.save()?;
+
+    println!();
+    println!("Setup complete! I'm {}, your local AI assistant.", config.name);
+    println!("Run '{} --help' for usage, or just ask me anything.", config.name);
+    println!();
+
+    Ok(config)
+}
+
+/// Try to handle input as a config command. Returns true if handled.
+fn try_config_command(input: &str) -> Result<bool> {
+    let lower = input.to_lowercase();
+    let words: Vec<&str> = input.split_whitespace().collect();
+
+    // "show config" / "show settings"
+    if lower.contains("show config") || lower.contains("show settings") || lower == "config" {
+        let config = LlmConfig::load()?;
+        println!("Configuration (~/.config/cosmic-ai/config.json):\n");
+        println!("  Name:          {}", config.name);
+        println!("  Ollama URL:    {}", config.ollama_url);
+        println!("  Ollama model:  {}", config.ollama_model);
+        println!("  Claude model:  {}", config.claude_model);
+        println!("  Claude key:    {}", if config.claude_api_key.is_some() { "set" } else { "not set" });
+        println!("  OpenAI model:  {}", config.openai_model);
+        println!("  OpenAI key:    {}", if config.openai_api_key.is_some() { "set" } else { "not set" });
+        return Ok(true);
+    }
+
+    // "use <model-or-backend>" — switch model
+    if lower.starts_with("use ") && words.len() == 2 {
+        let target = words[1];
+        let mut config = LlmConfig::load()?;
+        match target.to_lowercase().as_str() {
+            // Backend shortcuts
+            "claude" => { config.ollama_model = config.ollama_model.clone(); /* no change to ollama */ }
+            "openai" => {}
+            // Known ollama models
+            _ => {
+                config.ollama_model = target.to_string();
+                config.save()?;
+                println!("Ollama model set to: {}", target);
+                return Ok(true);
+            }
+        }
+    }
+
+    // "set claude key <key>" / "set openai key <key>" / "claude key <key>"
+    if (lower.contains("claude") || lower.contains("openai")) && lower.contains("key") {
+        // Find something that looks like an API key (long alphanumeric/dash string)
+        if let Some(key) = words.iter().find(|w| w.len() > 20 && !w.contains("key")) {
+            let mut config = LlmConfig::load()?;
+            if lower.contains("claude") {
+                config.claude_api_key = Some(key.to_string());
+                config.save()?;
+                println!("Claude API key set.");
+                return Ok(true);
+            } else if lower.contains("openai") {
+                config.openai_api_key = Some(key.to_string());
+                config.save()?;
+                println!("OpenAI API key set.");
+                return Ok(true);
+            }
+        } else {
+            if lower.contains("remove") || lower.contains("delete") || lower.contains("clear") {
+                let mut config = LlmConfig::load()?;
+                if lower.contains("claude") {
+                    config.claude_api_key = None;
+                    config.save()?;
+                    println!("Claude API key removed.");
+                } else {
+                    config.openai_api_key = None;
+                    config.save()?;
+                    println!("OpenAI API key removed.");
+                }
+                return Ok(true);
+            }
+            println!("Please include the API key, e.g.:");
+            if lower.contains("claude") {
+                println!("  ai set claude key sk-ant-...");
+            } else {
+                println!("  ai set openai key sk-...");
+            }
+            return Ok(true);
+        }
+    }
+
+    // "set model <backend> <model>" / "set ollama model <name>"
+    if lower.contains("set") && lower.contains("model") {
+        let mut config = LlmConfig::load()?;
+        if let Some(model_name) = words.last() {
+            if lower.contains("claude") {
+                config.claude_model = model_name.to_string();
+                config.save()?;
+                println!("Claude model set to: {}", model_name);
+                return Ok(true);
+            } else if lower.contains("openai") {
+                config.openai_model = model_name.to_string();
+                config.save()?;
+                println!("OpenAI model set to: {}", model_name);
+                return Ok(true);
+            } else {
+                config.ollama_model = model_name.to_string();
+                config.save()?;
+                println!("Ollama model set to: {}", model_name);
+                return Ok(true);
+            }
+        }
+    }
+
+    // "call me <name>" / "set name <name>"
+    if (lower.starts_with("call me ") || lower.starts_with("set name ")) && words.len() >= 3 {
+        let new_name = words.last().unwrap().to_string();
+        let mut config = LlmConfig::load()?;
+        let old_name = config.name.clone();
+        config.name = new_name.clone();
+        config.save()?;
+
+        // Create symlink
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+        let bin_dir = PathBuf::from(&home).join(".local/bin");
+        let ai_bin = bin_dir.join("ai");
+        let named_bin = bin_dir.join(&new_name);
+        if ai_bin.exists() && !named_bin.exists() {
+            let _ = unix::fs::symlink(&ai_bin, &named_bin);
+        }
+        // Remove old symlink if it was different
+        if old_name != "ai" && old_name != new_name {
+            let old_bin = bin_dir.join(&old_name);
+            if old_bin.is_symlink() {
+                let _ = std::fs::remove_file(&old_bin);
+            }
+        }
+
+        println!("I'm now called '{}'. You can use that name to invoke me.", new_name);
+        return Ok(true);
+    }
+
+    // "list models" / "show models"
+    if lower == "list models" || lower == "show models" || lower == "models" {
+        println!("Fetching ollama models...");
+        let output = Command::new("ollama").arg("list").output();
+        match output {
+            Ok(o) => print!("{}", String::from_utf8_lossy(&o.stdout)),
+            Err(_) => println!("Could not reach ollama."),
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn history_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    PathBuf::from(home).join(".local/share/cosmic-ai/history.json")
+}
+
+fn load_history() -> Vec<Message> {
+    let path = history_path();
+    if path.exists() {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn save_history(messages: &[Message]) -> Result<()> {
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Keep last 100 messages to avoid unbounded growth
+    let to_save = if messages.len() > 100 {
+        &messages[messages.len() - 100..]
+    } else {
+        messages
+    };
+    std::fs::write(&path, serde_json::to_string_pretty(to_save)?)?;
+    Ok(())
+}
+
+/// Check if user input is asking to run commands from the previous response
+fn is_run_request(input: &str) -> bool {
+    let input = input.to_lowercase();
+    let patterns = [
+        "run that", "run it", "do it", "run them", "execute that", "execute it",
+        "yes run", "yes do", "go ahead", "run the command", "run the commands",
+        "run those", "execute those", "yes please", "please run",
+    ];
+    patterns.iter().any(|p| input.contains(p))
+}
+
+/// Extract and run commands from the last AI response in history
+fn run_commands_from_history(messages: &[Message]) -> Result<bool> {
+    // Find the last assistant message
+    if let Some(last) = messages.iter().rev().find(|m| m.role == "assistant") {
+        let commands = extract_shell_blocks(&last.content);
+        if commands.is_empty() {
+            println!("No commands found in the last response.");
+            return Ok(false);
+        }
+        for cmd in &commands {
+            offer_single_command(cmd)?;
+        }
+        Ok(true)
+    } else {
+        println!("No previous AI response to run commands from.");
+        Ok(false)
+    }
+}
+
+/// Extract shell code blocks from text
+fn extract_shell_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut in_block = false;
+    let mut block_lang = String::new();
+    let mut block_lines: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        if line.starts_with("```") && !in_block {
+            in_block = true;
+            block_lang = line.trim_start_matches('`').trim().to_lowercase();
+            block_lines.clear();
+        } else if line.starts_with("```") && in_block {
+            in_block = false;
+            if is_shell_block(&block_lang) && !block_lines.is_empty() {
+                blocks.push(block_lines.join("\n"));
+            }
+        } else if in_block {
+            block_lines.push(line.to_string());
+        }
+    }
+    blocks
+}
+
+/// Look for code blocks with shell commands in the response and offer to run them
+fn offer_to_run_commands(response: &str) -> Result<()> {
+    for cmd in &extract_shell_blocks(response) {
+        offer_single_command(cmd)?;
+    }
+    Ok(())
+}
+
+fn is_shell_block(lang: &str) -> bool {
+    matches!(lang, "" | "bash" | "sh" | "shell" | "zsh" | "console" | "terminal")
+}
+
+fn offer_single_command(cmd: &str) -> Result<()> {
+    // Skip if it contains sudo — show it but require manual confirmation
+    let has_sudo = cmd.lines().any(|l| l.trim().starts_with("sudo"));
+
+    println!("\n  Run this command?");
+    for line in cmd.lines() {
+        println!("  $ {}", line);
+    }
+    if has_sudo {
+        println!("  (contains sudo — will need your password)");
+    }
+    print!("  [y/N] ");
+    io::stdout().flush()?;
+
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+
+    if answer.trim().eq_ignore_ascii_case("y") {
+        println!();
+        for line in cmd.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            println!("  $ {}", line);
+            let output = Command::new("bash")
+                .arg("-c")
+                .arg(line)
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .status();
+
+            match output {
+                Ok(status) => {
+                    if !status.success() {
+                        eprintln!("  Command exited with status: {}", status);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  Failed to run command: {}", e);
+                    break;
+                }
+            }
+        }
+        println!();
+    }
+
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("cosmic_ai=info".parse()?)
+        )
+        .without_time()
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+
+    let config = if !LlmConfig::exists() {
+        setup_wizard()?
+    } else {
+        LlmConfig::load()?
+    };
+
+    if cli.show_context {
+        let ctx = SystemContext::gather()?;
+        println!("{}", ctx.as_prompt());
+        return Ok(());
+    }
+
+    if cli.history {
+        let messages = load_history();
+        if messages.is_empty() {
+            println!("No conversation history.");
+        } else {
+            for msg in &messages {
+                let prefix = if msg.role == "user" { "you" } else { " ai" };
+                println!("{}> {}\n", prefix, msg.content);
+            }
+        }
+        return Ok(());
+    }
+
+    let context = if cli.no_context {
+        None
+    } else {
+        Some(SystemContext::gather()?)
+    };
+
+    let preferred = cli.backend.as_deref().and_then(parse_backend);
+
+    if cli.query.is_empty() {
+        interactive_mode(&config, preferred, context.as_ref(), cli.new).await
+    } else {
+        let query = cli.query.join(" ");
+        // Check for config commands first
+        if try_config_command(&query)? {
+            return Ok(());
+        }
+        // If user says "run that" etc., run commands from last response
+        if is_run_request(&query) {
+            let messages = load_history();
+            run_commands_from_history(&messages)?;
+            return Ok(());
+        }
+        one_shot(&config, preferred, context.as_ref(), &query, cli.new).await
+    }
+}
+
+fn parse_backend(s: &str) -> Option<Backend> {
+    match s.to_lowercase().as_str() {
+        "ollama" | "local" => Some(Backend::Ollama),
+        "claude" => Some(Backend::Claude),
+        "openai" => Some(Backend::OpenAI),
+        _ => None,
+    }
+}
+
+async fn one_shot(
+    config: &LlmConfig,
+    preferred: Option<Backend>,
+    context: Option<&SystemContext>,
+    query: &str,
+    new: bool,
+) -> Result<()> {
+    let mut messages = if new { Vec::new() } else { load_history() };
+
+    messages.push(Message {
+        role: "user".into(),
+        content: query.into(),
+    });
+
+    let response = router::query(config, &messages, preferred, context).await?;
+    println!("{}", response.content);
+    eprintln!("\n[{}]", response.backend);
+
+    offer_to_run_commands(&response.content)?;
+
+    messages.push(Message {
+        role: "assistant".into(),
+        content: response.content,
+    });
+    save_history(&messages)?;
+
+    Ok(())
+}
+
+async fn interactive_mode(
+    config: &LlmConfig,
+    preferred: Option<Backend>,
+    context: Option<&SystemContext>,
+    new: bool,
+) -> Result<()> {
+    let mut messages = if new { Vec::new() } else { load_history() };
+    let stdin = io::stdin();
+
+    println!("{} interactive mode", config.name);
+    println!("  quit/exit  — exit    clear — new conversation");
+    println!("  context    — show system info    history — show conversation");
+    if !messages.is_empty() {
+        println!("  (resumed {} messages from history, use --new to start fresh)", messages.len());
+    }
+    println!();
+
+    loop {
+        print!("you> ");
+        io::stdout().flush()?;
+
+        let mut input = String::new();
+        if stdin.lock().read_line(&mut input)? == 0 {
+            break;
+        }
+
+        let input = input.trim();
+        if input.is_empty() {
+            continue;
+        }
+
+        match input {
+            "quit" | "exit" => break,
+            "clear" => {
+                messages.clear();
+                save_history(&messages)?;
+                println!("Conversation cleared.\n");
+                continue;
+            }
+            "context" => {
+                if let Some(ctx) = context {
+                    println!("{}\n", ctx.as_prompt());
+                } else {
+                    println!("No system context loaded.\n");
+                }
+                continue;
+            }
+            "history" => {
+                if messages.is_empty() {
+                    println!("No conversation history.\n");
+                } else {
+                    for msg in &messages {
+                        let prefix = if msg.role == "user" { "you".to_string() } else { format!("{:>3}", config.name) };
+                        println!("{}> {}\n", prefix, msg.content);
+                    }
+                }
+                continue;
+            }
+            s if is_run_request(s) => {
+                run_commands_from_history(&messages)?;
+                continue;
+            }
+            s if try_config_command(s)? => {
+                continue;
+            }
+            _ => {}
+        }
+
+        messages.push(Message {
+            role: "user".into(),
+            content: input.into(),
+        });
+
+        match router::query(config, &messages, preferred, context).await {
+            Ok(response) => {
+                println!("\n{}", response.content);
+                eprintln!("[{}]\n", response.backend);
+
+                offer_to_run_commands(&response.content)?;
+
+                messages.push(Message {
+                    role: "assistant".into(),
+                    content: response.content,
+                });
+                save_history(&messages)?;
+            }
+            Err(e) => {
+                eprintln!("Error: {}\n", e);
+                messages.pop();
+            }
+        }
+    }
+
+    Ok(())
+}
