@@ -55,7 +55,7 @@ impl Default for LlmConfig {
             ollama_url: "http://localhost:11434".into(),
             ollama_model: "qwen2".into(),
             claude_api_key: None,
-            claude_model: "claude-sonnet-4-20250514".into(),
+            claude_model: "claude-opus-5-5".into(),
             openai_api_key: None,
             openai_model: "gpt-4o".into(),
         }
@@ -87,6 +87,12 @@ impl LlmConfig {
         let config_file = config_dir.join("config.json");
         std::fs::create_dir_all(&config_dir)?;
         std::fs::write(&config_file, serde_json::to_string_pretty(self)?)?;
+        // The file holds API keys: readable by the owner only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&config_file, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 }
@@ -151,7 +157,9 @@ pub async fn query_claude(config: &LlmConfig, system: &str, messages: &[Message]
 
     let body = serde_json::json!({
         "model": config.claude_model,
-        "max_tokens": 4096,
+        // Current models think before answering, and that thinking counts
+        // towards this limit, so leave room for it.
+        "max_tokens": 16000,
         "system": system,
         "messages": api_messages,
     });
@@ -173,10 +181,27 @@ pub async fn query_claude(config: &LlmConfig, system: &str, messages: &[Message]
     }
 
     let data: serde_json::Value = resp.json().await?;
-    let content = data["content"][0]["text"]
-        .as_str()
-        .unwrap_or("No response")
-        .to_string();
+    // The reply is a list of blocks. Current models put a thinking block
+    // first, so join the text blocks rather than reading the first block.
+    let content: String = data["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let content = if content.is_empty() {
+        match data["stop_reason"].as_str() {
+            Some("refusal") => "Claude declined to answer this request.".to_string(),
+            Some("max_tokens") => "Claude ran out of room before answering.".to_string(),
+            _ => "No response".to_string(),
+        }
+    } else {
+        content
+    };
 
     Ok(LlmResponse { content, backend: Backend::Claude })
 }
@@ -326,7 +351,9 @@ pub async fn stream_claude(
 
     let body = serde_json::json!({
         "model": config.claude_model,
-        "max_tokens": 4096,
+        // Current models think before answering, and that thinking counts
+        // towards this limit, so leave room for it.
+        "max_tokens": 16000,
         "system": system,
         "messages": api_messages,
         "stream": true,

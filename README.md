@@ -216,7 +216,7 @@ ai models                           # List available ollama models
 ai use llama3.2                     # Switch ollama model
 ai set claude key sk-ant-xxx...     # Set Claude API key
 ai set openai key sk-xxx...         # Set OpenAI API key
-ai set model claude claude-opus-4-20250514  # Change Claude model
+ai set model claude claude-sonnet-5-5   # Change Claude model
 ai clear claude key                 # Remove Claude API key
 ai call me jarvis                   # Rename the assistant
 ```
@@ -229,7 +229,7 @@ ai call me jarvis                   # Rename the assistant
   "ollama_url": "http://localhost:11434",
   "ollama_model": "llama3.2",
   "claude_api_key": null,
-  "claude_model": "claude-sonnet-4-20250514",
+  "claude_model": "claude-opus-5-5",
   "openai_api_key": null,
   "openai_model": "gpt-4o"
 }
