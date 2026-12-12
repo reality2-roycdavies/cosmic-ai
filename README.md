@@ -102,7 +102,7 @@ If you have an AMD GPU and want ollama to use it:
 ## Building
 
 ```bash
-git clone https://github.com/roycdavies/cosmic-ai.git
+git clone https://github.com/reality2-roycdavies/cosmic-ai.git
 cd cosmic-ai
 just build-release
 ```
@@ -265,4 +265,4 @@ busctl --user call org.cosmicai.Daemon /org/cosmicai/Daemon org.cosmicai.Daemon 
 
 ## License
 
-GPL-3.0
+[GNU GPL version 3](LICENSE)
